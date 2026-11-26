@@ -1,11 +1,13 @@
 package client
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log"
-	"net/url"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/DataDog/datadog-go/v5/statsd"
 	"github.com/seabird-chat/seabird-go"
@@ -16,6 +18,10 @@ import (
 type SeabirdClient struct {
 	*seabird.Client
 	datadogClient *statsd.Client
+
+	// channelNames holds each channel's display name by ID, for tagging.
+	channelNamesMu sync.Mutex
+	channelNames   map[string]string
 }
 
 // NewSeabirdClient returns a new seabird client
@@ -33,6 +39,7 @@ func NewSeabirdClient(seabirdCoreURL, seabirdCoreToken, dogstatsdEndpoint string
 	return &SeabirdClient{
 		Client:        seabirdClient,
 		datadogClient: dogstatsdClient,
+		channelNames:  make(map[string]string),
 	}, nil
 }
 
@@ -100,18 +107,7 @@ func (c *SeabirdClient) close() error {
 }
 
 func (c *SeabirdClient) messageCallback(event *pb.MessageEvent) {
-	// channel and user appear to be query escaped so, undo that
-	cleanedChannel, _ := url.QueryUnescape(event.Source.ChannelId)
-	channelTag := fmt.Sprintf("channel:%s", cleanedChannel)
-	cleanedUser, _ := url.QueryUnescape(event.Source.User.Id)
-	userTag := fmt.Sprintf("user:%s", cleanedUser)
-
-	displayNameTag := fmt.Sprintf("display_name:%s", event.Source.User.DisplayName)
-	tags := []string{
-		channelTag,
-		displayNameTag,
-		userTag,
-	}
+	tags := c.sourceTags(event.Source)
 	// TODO: This assumes max of 1 message per second per user.
 	c.datadogClient.Count("seabird.message", 1, tags, 1)
 	c.datadogClient.Count("seabird.message.words", countWords(event.Text), tags, 1)
@@ -179,18 +175,7 @@ func parseConsume(text string) (food string) {
 }
 
 func (c *SeabirdClient) actionCallback(action *pb.ActionEvent) {
-	// channel and user appear to be query escaped so, undo that
-	cleanedChannel, _ := url.QueryUnescape(action.Source.ChannelId)
-	channelTag := fmt.Sprintf("channel:%s", cleanedChannel)
-	cleanedUser, _ := url.QueryUnescape(action.Source.User.Id)
-	userTag := fmt.Sprintf("user:%s", cleanedUser)
-
-	displayNameTag := fmt.Sprintf("display_name:%s", action.Source.User.DisplayName)
-	tags := []string{
-		channelTag,
-		displayNameTag,
-		userTag,
-	}
+	tags := c.sourceTags(action.Source)
 
 	c.datadogClient.Count("seabird.message", 1, tags, 1)
 	c.datadogClient.Count("seabird.message.words", countWords(action.Text), tags, 1)
@@ -212,20 +197,68 @@ func (c *SeabirdClient) actionCallback(action *pb.ActionEvent) {
 
 }
 
+// sourceTags returns the tags for where a message came from.
+func (c *SeabirdClient) sourceTags(source *pb.ChannelSource) []string {
+	tags := []string{
+		fmt.Sprintf("channel:%s", source.GetChannelId()),
+		fmt.Sprintf("display_name:%s", source.GetUser().GetDisplayName()),
+		fmt.Sprintf("user:%s", source.GetUser().GetId()),
+	}
+
+	c.channelNamesMu.Lock()
+	name := c.channelNames[source.GetChannelId()]
+	c.channelNamesMu.Unlock()
+	if name != "" {
+		tags = append(tags, fmt.Sprintf("channel_name:%s", name))
+	}
+	return tags
+}
+
+// setChannelName records a channel's display name for tagging.
+func (c *SeabirdClient) setChannelName(channel *pb.Channel) {
+	c.channelNamesMu.Lock()
+	defer c.channelNamesMu.Unlock()
+
+	c.channelNames[channel.GetId()] = channel.GetDisplayName()
+}
+
+// loadChannelNames records the display name of every channel core knows
+// about. Names also arrive as channels change, so failing only means they're
+// missing until then.
+func (c *SeabirdClient) loadChannelNames() {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	resp, err := c.Inner.ListChannels(ctx, &pb.ListChannelsRequest{IncludeInactive: true})
+	if err != nil {
+		log.Printf("failed to list channels, so channel names will fill in as they change: %v", err)
+		return
+	}
+	for _, channel := range resp.GetChannels() {
+		c.setChannelName(channel)
+	}
+}
+
 // Run runs
 func (c *SeabirdClient) Run() error {
 	events, err := c.StreamEvents(map[string]*pb.CommandMetadata{})
 	if err != nil {
 		return err
 	}
-
 	defer events.Close()
+
+	// The stream is already open, so no channel changes are missed while
+	// listing them.
+	c.loadChannelNames()
+
 	for event := range events.C {
 		switch v := event.GetInner().(type) {
 		case *pb.Event_Message:
 			go c.messageCallback(v.Message)
 		case *pb.Event_Action:
 			go c.actionCallback(v.Action)
+		case *pb.Event_ChannelUpdated:
+			c.setChannelName(v.ChannelUpdated.GetChannel())
 		}
 	}
 	return errors.New("event stream closed")

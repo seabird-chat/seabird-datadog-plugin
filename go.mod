@@ -6,7 +6,7 @@ require (
 	github.com/DataDog/datadog-go/v5 v5.9.0
 	github.com/mattn/go-isatty v0.0.24
 	github.com/rs/zerolog v1.35.1
-	github.com/seabird-chat/seabird-go v0.6.1
+	github.com/seabird-chat/seabird-go v0.7.0
 )
 
 require (
